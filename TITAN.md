@@ -59,11 +59,11 @@ A: Type /image followed by your prompt, use the Image tab, or call POST /v1/imag
 <!-- source: seed | added: 2026-11-19 -->
 
 ### Q: How do I generate a video?
-A: Type /video followed by your prompt, use the Video tab, or call POST /v1/video. Heavy video models such as CogVideoX, LTX-Video, Wan 2.1 and Stable Video Diffusion run on your own device; the animate generator also works online in the browser.
+A: Type /video followed by your prompt, or use the Video tab. Online, LTX-Video on Hugging Face makes 2 to 8 second clips from text or from an image in about a minute. On your own device, titan.py can also run CogVideoX, Wan 2.1, ModelScope and Stable Video Diffusion.
 <!-- source: seed | added: 2026-11-19 -->
 
 ### Q: Which video generators work online?
-A: Only the animate generator works online, because it runs in your browser. CogVideoX, LTX-Video, Wan 2.1, ModelScope and Stable Video Diffusion run on your device with titan.py and work best with a GPU.
+A: Two work online: ltx-hf, which makes clips with LTX-Video on Hugging Face's free GPUs, and animate, which runs in your browser. CogVideoX, LTX-Video (local), Wan 2.1, ModelScope and Stable Video Diffusion run on your device with titan.py and need a GPU.
 <!-- source: seed | added: 2026-11-19 -->
 
 ### Q: Where do your images come from?

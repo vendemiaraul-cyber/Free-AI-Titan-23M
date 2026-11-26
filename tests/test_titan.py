@@ -1,4 +1,5 @@
 """Tests for titan.py (tiny model, no network). Run: python -m unittest discover tests"""
+import io
 import json
 import shutil
 import sys
@@ -161,7 +162,7 @@ class BrainTests(unittest.TestCase):
         self.assertTrue(Path(r["file"]).exists())
         self.assertEqual(r["frames"], 6)
         names = [x["name"] for x in self.b.videos.backends()]
-        self.assertEqual(names[0], "animate")
+        self.assertEqual(names[:2], ["ltx-hf", "animate"])
         self.assertIn("cogvideox", names)
 
     def test_mcp(self):
@@ -332,6 +333,44 @@ class DownloadTests(unittest.TestCase):
         finally:
             srv.shutdown()
             wait_trainer(b)
+
+
+class LTXHuggingFaceTests(unittest.TestCase):
+    def test_text_and_image_to_video_via_space_api(self):
+        sent = []
+
+        class Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def opener(req, timeout=0):
+            sent.append(req)
+            url = req.full_url
+            if url.endswith("/gradio_api/upload"):
+                return Resp(b'["/tmp/gradio/in.png"]')
+            if url.endswith(("/call/text_to_video", "/call/image_to_video")):
+                return Resp(b'{"event_id": "e1"}')
+            if url.endswith("/e1"):
+                return Resp(b'event: complete\ndata: [{"video": {"path": "/tmp/out.mp4"}, "subtitles": null}, 99]\n\n')
+            if "gradio_api/file=/tmp/out.mp4" in url:
+                return Resp(b"MP4DATA")
+            raise AssertionError(url)
+
+        data, info = titan.ltx_hf_video("a boat", seconds=3, token="hf_x", opener=opener)
+        self.assertEqual((data, info["seed"], info["mode"]), (b"MP4DATA", 99, "text-to-video"))
+        body = json.loads(next(r for r in sent if r.full_url.endswith("/call/text_to_video")).data)["data"]
+        self.assertEqual((len(body), body[0], body[6], body[7]), (13, "a boat", "text-to-video", 3.0))
+        self.assertEqual(sent[0].get_header("Authorization"), "Bearer hf_x")
+        sent.clear()
+        data, info = titan.ltx_hf_video("it moves", image=b"PNG", opener=opener)
+        self.assertEqual(info["mode"], "image-to-video")
+        body = json.loads(next(r for r in sent if r.full_url.endswith("/call/image_to_video")).data)["data"]
+        self.assertEqual(body[2]["path"], "/tmp/gradio/in.png")
+        with self.assertRaises(RuntimeError):
+            titan.parse_gradio_events("event: error\ndata: null\n\n")
 
 
 class HTTPTests(unittest.TestCase):

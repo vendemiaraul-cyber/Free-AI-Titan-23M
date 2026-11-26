@@ -1052,6 +1052,9 @@ class PerchanceImageGenerator:
 # =============================================================================
 
 VIDEO_BACKENDS: dict[str, dict] = {
+    "ltx-hf": {"kind": "text/image-to-video", "online": True, "gpu": False, "space": "Lightricks/ltx-video-distilled",
+               "description": "LTX-Video 0.9.8 13B on Hugging Face (Lightricks' LTX Video Fast Space). Uses your Hugging Face "
+                              "account's free daily GPU time (set HF_TOKEN); 2–8 second clips, about a minute each."},
     "animate": {"kind": "image-to-video", "online": True, "gpu": False,
                 "description": "Ken Burns zoom/pan over an image (your Perchance image or an upload). "
                                "Runs anywhere, also in the browser edition."},
@@ -1069,6 +1072,72 @@ VIDEO_BACKENDS: dict[str, dict] = {
             "gated": True,
             "description": "Stable Video Diffusion XT: animates an image (accept its license on Hugging Face first)."},
 }
+
+
+LTX_NEGATIVE = "worst quality, inconsistent motion, blurry, jittery, distorted"
+
+
+def space_url(space_id: str) -> str:
+    return "https://" + re.sub(r"[^a-z0-9]+", "-", space_id.lower()) + ".hf.space"
+
+
+def parse_gradio_events(text: str) -> Any:
+    """The `complete` payload of a Gradio event stream; raises on an `error` event."""
+    for block in re.split(r"\r?\n\r?\n", text):
+        ev = re.search(r"^event:\s*(.+)$", block, re.M)
+        data = re.search(r"^data:\s*(.*)$", block, re.M)
+        if not ev:
+            continue
+        if ev.group(1).strip() == "complete":
+            return json.loads(data.group(1))
+        if ev.group(1).strip() == "error":
+            raw = data.group(1) if data else ""
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                msg = raw
+            raise RuntimeError(str(msg) if msg not in (None, "", "null") else
+                               "the Space reported an error (often: the free daily GPU quota is used up, or the Space is busy)")
+    raise RuntimeError("the Space closed the connection without a result")
+
+
+def ltx_hf_video(prompt: str, negative: str = "", image: Optional[bytes] = None, seconds: float = 2.0,
+                 width: int = 704, height: int = 512, token: str = "", space: str = "",
+                 opener: Callable = urllib.request.urlopen) -> tuple[bytes, dict]:
+    """Make a clip with LTX-Video on Hugging Face's free ZeroGPU Space. Returns (mp4 bytes, info)."""
+    space = space or VIDEO_BACKENDS["ltx-hf"]["space"]
+    base = space_url(space)
+    auth = {"Authorization": f"Bearer {token}"} if token else {}
+    snap = lambda n, lo, hi: max(lo, min(hi, round(float(n) / 32) * 32))
+    seconds = max(0.3, min(8.5, float(seconds or 2)))
+    width, height = snap(width or 704, 256, 1280), snap(height or 512, 256, 1280)
+    api, mode, img = "text_to_video", "text-to-video", None
+
+    def call(url, data=None, headers=None, timeout=600):
+        req = urllib.request.Request(url, data=data, headers={"User-Agent": USER_AGENT, **auth, **(headers or {})},
+                                     method="POST" if data is not None else "GET")
+        with opener(req, timeout=timeout) as r:
+            return r.read()
+
+    if image:
+        boundary = uuid.uuid4().hex
+        body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"titan-input.png\"\r\n"
+                f"Content-Type: image/png\r\n\r\n").encode() + image + f"\r\n--{boundary}--\r\n".encode()
+        path = json.loads(call(f"{base}/gradio_api/upload", body,
+                               {"Content-Type": f"multipart/form-data; boundary={boundary}"}))[0]
+        img, api, mode = {"path": path, "meta": {"_type": "gradio.FileData"}}, "image_to_video", "image-to-video"
+    # the Space's inputs, in order: prompt, negative, image, video, height, width, mode, duration,
+    # frames_to_use, seed, randomize_seed, guidance_scale, improve_texture
+    data = [prompt, negative or LTX_NEGATIVE, img, None, height, width, mode, seconds, 9, 42, True, 1, True]
+    event = json.loads(call(f"{base}/gradio_api/call/{api}", json.dumps({"data": data}).encode(),
+                            {"Content-Type": "application/json"}))["event_id"]
+    out = parse_gradio_events(call(f"{base}/gradio_api/call/{api}/{event}").decode())
+    file = out[0].get("video", out[0]) if isinstance(out[0], dict) else {}
+    url = file.get("url") or (f"{base}/gradio_api/file={file['path']}" if file.get("path") else None)
+    if not url:
+        raise RuntimeError("the Space finished but returned no video")
+    return call(url), {"seed": out[1], "seconds": seconds, "width": width, "height": height, "mode": mode,
+                       "space": space, "url": url}
 
 
 def _has(mod: str) -> bool:
@@ -1220,11 +1289,11 @@ class VideoGenerator:
         cuda = torch.cuda.is_available()
         out = []
         for name, spec in VIDEO_BACKENDS.items():
-            deps = ["PIL"] if name == "animate" else ["diffusers", "transformers", "huggingface_hub", "PIL"]
+            deps = [] if name == "ltx-hf" else ["PIL"] if name == "animate" else ["diffusers", "transformers", "huggingface_hub", "PIL"]
             missing = [d for d in deps if not _has(d)]
             out.append({"name": name, **{k: v for k, v in spec.items() if k != "pipeline"},
                         "available": not missing, "missing": missing,
-                        "where": "device + browser" if spec["online"] else "device only",
+                        "where": "Hugging Face (online)" if name == "ltx-hf" else "device + browser" if spec["online"] else "device only",
                         "download": self.downloads.status(name),
                         "pip": None if not missing else "pip install " + " ".join(VIDEO_PIP),
                         "warning": None if (not spec["gpu"] or cuda) else "no CUDA GPU found: will be very slow on CPU"})
@@ -1232,9 +1301,16 @@ class VideoGenerator:
 
     def generate(self, prompt: str, backend: str = "animate", image: Optional[bytes] = None,
                  frames: Optional[int] = None, fps: int = 12, steps: Optional[int] = None,
-                 seed: Optional[int] = None, negative: str = "") -> dict:
+                 seed: Optional[int] = None, negative: str = "", seconds: Optional[float] = None) -> dict:
         if backend not in VIDEO_BACKENDS:
             raise ValueError(f"unknown video backend {backend!r}; choose from {list(VIDEO_BACKENDS)}")
+        if backend == "ltx-hf":
+            data, info = ltx_hf_video(prompt, negative, image, seconds or (frames / 30 if frames else 2.0),
+                                      token=os.environ.get("HF_TOKEN", ""), space=os.environ.get("TITAN_VIDEO_SPACE", ""))
+            path = self.cfg.out_dir / f"video_ltx-hf_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+            path.write_bytes(data)
+            return {"ok": True, "backend": backend, "file": str(path), "frames": None, "fps": 30, "seed": info["seed"],
+                    "seconds": info["seconds"], "notes": [f"made with LTX-Video on Hugging Face ({info['space']})"]}
         seed = random.randint(0, 2**31 - 1) if seed is None else seed
         notes = []
         pil = None
@@ -1832,7 +1908,7 @@ UI_HTML = r"""<!doctype html>
 :root[data-theme="dark"]{--bg:#0b1220;--panel:#111b2c;--ink:#e6f1f3;--muted:#93a9b3;--line:#22324a;--accent:#2dd4bf;
 --accent-ink:#03201d;--me:#0f766e;--me-ink:#fff;--bot:#17253a;--note:#3a2f10;--note-ink:#ffd978;--err:#ff8a80;
 --grad-a:#5eead4;--grad-b:#22d3ee;--glow-a:rgba(45,212,191,.22);--glow-b:rgba(34,211,238,.14);--chip:#15243a;--code:#060b14;--code-ink:#d8f3ef}
-*{box-sizing:border-box}html,body{margin:0;height:100%}
+*{box-sizing:border-box}html,body{margin:0;height:100%}[hidden]{display:none!important}
 body{background:var(--bg);color:var(--ink);font:15px/1.55 Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
 .display{font-family:Unbounded,Inter,system-ui,sans-serif;letter-spacing:-.01em}
 code,pre,.mono{font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
@@ -2152,7 +2228,8 @@ footer{color:var(--muted);font-size:13px;padding:36px 0 44px;text-align:center}
     <label>Prompt<textarea id="vidPrompt" rows="2" placeholder="a paper boat drifting on a rainy street"></textarea></label>
     <div class="grid">
       <label>Generator<select id="vidBackend"></select></label>
-      <label>Frames (blank = default)<input id="vidFrames" type="number" min="8" max="200"></label>
+      <label id="vidFramesL">Frames (blank = default)<input id="vidFrames" type="number" min="8" max="200"></label>
+      <label id="vidSecondsL" hidden>Length in seconds (0.3–8.5)<input id="vidSeconds" type="number" min="0.3" max="8.5" step="0.5" placeholder="2"></label>
     </div>
     <label>Image to animate (optional)<input id="vidImage" type="file" accept="image/*"></label>
     <div><button class="go" id="vidGo">Generate video</button></div>
@@ -2271,6 +2348,8 @@ api("/v1/video/backends").then(r=>{
   BACKENDS=r.backends||[];
   $("#vidBackend").innerHTML=`<option value="browser">animate — in this browser (works online)</option>`+
     BACKENDS.map(b=>`<option value="${esc(b.name)}" ${b.available?"":"disabled"}>${esc(b.name)} — ${esc(b.where)}${b.available?"":" (not installed)"}</option>`).join("");
+  const online = BACKENDS.find(b=>b.name==="ltx-hf" && b.available);
+  if(online) $("#vidBackend").value="ltx-hf";
   showVidHint(); renderDownloads();
 }).catch(()=>{$("#vidBackend").innerHTML=`<option value="browser">animate — in this browser (works online)</option>`; showVidHint(); renderDownloads();});
 
@@ -2308,17 +2387,18 @@ function renderDownloads(){
 async function refreshDownloads(){ try{ const r=await api("/v1/video/backends"); BACKENDS=r.backends||[]; }catch(e){} renderDownloads(); }
 $("#vidBackend").onchange=showVidHint;
 function showVidHint(){const v=$("#vidBackend").value; const b=BACKENDS.find(x=>x.name===v);
+  $("#vidSecondsL").hidden = v!=="ltx-hf"; $("#vidFramesL").hidden = v==="ltx-hf";
   $("#vidHint").textContent = v==="browser" ? "Runs right here: animates your image (or a title card) into a WebM clip." : (b? b.description+(b.warning?" ⚠ "+b.warning:"") : "");}
 function readFile(f){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsDataURL(f);});}
 $("#vidGo").onclick=async()=>{
   const p=$("#vidPrompt").value.trim(), be=$("#vidBackend").value, f=$("#vidImage").files[0], btn=$("#vidGo");
-  btn.disabled=true; $("#vidHint").textContent="Generating… heavy generators can take minutes.";
+  btn.disabled=true; $("#vidHint").textContent = be==="ltx-hf" ? "Generating on Hugging Face… usually 30–90 seconds." : "Generating… heavy generators can take minutes.";
   try{
     const dataUrl = f ? await readFile(f) : null;
     if(be==="browser"){ const url=await browserAnimate(dataUrl,p,+$("#vidFrames").value||72);
       $("#vidOut").innerHTML=`<video src="${url}" controls autoplay loop muted playsinline></video><p class="hint"><a href="${url}" download="titan-animate.webm">Download</a></p>`; $("#vidHint").textContent="Done.";}
-    else{ const r=await api("/v1/video",{prompt:p,backend:be,frames:+$("#vidFrames").value||null,image_base64:dataUrl?dataUrl.split(",")[1]:null});
-      const u=r.video_url; $("#vidOut").innerHTML=(u.endsWith(".gif")?`<img src="${esc(u)}" alt="">`:`<video src="${esc(u)}" controls autoplay loop muted playsinline></video>`)+`<p class="hint"><a href="${esc(u)}" download>Download</a> ${esc((r.notes||[]).join(" "))}</p>`; $("#vidHint").textContent="Done.";}
+    else{ const r=await api("/v1/video",{prompt:p,backend:be,frames:+$("#vidFrames").value||null,seconds:+$("#vidSeconds").value||null,image_base64:dataUrl?dataUrl.split(",")[1]:null});
+      const u=r.video_url; $("#vidOut").innerHTML=(u.endsWith(".gif")?`<img src="${esc(u)}" alt="">`:`<video src="${esc(u)}" controls autoplay loop muted playsinline></video>`)+`<p class="hint"><a href="${esc(u)}" download target="_blank" rel="noopener">Download</a> ${esc((r.notes||[]).join(" "))}</p>`; $("#vidHint").textContent="Done.";}
   }catch(err){$("#vidHint").innerHTML=`<span class="err">${esc(err.message)}</span>`} finally{btn.disabled=false}
 };
 async function browserAnimate(dataUrl, prompt, frames){
@@ -2494,7 +2574,7 @@ class TitanHTTP(BaseHTTPRequestHandler):
                 img = base64.b64decode(body["image_base64"]) if body.get("image_base64") else None
                 r = b.videos.generate(str(body.get("prompt", "")), body.get("backend") or "animate", img,
                                       body.get("frames"), int(body.get("fps") or 0) or 12, body.get("steps"),
-                                      body.get("seed"), str(body.get("negative_prompt", "")))
+                                      body.get("seed"), str(body.get("negative_prompt", "")), body.get("seconds"))
                 r["video_url"] = self._file_url(r["file"])
                 return self._json(r)
             if p == "/v1/video/download":  # start downloading a video generator's weights

@@ -1,7 +1,7 @@
 // Run with: node --test cloudflare/test/
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker, { DEFAULT_PERCHANCE_URL, parseEntries, searchEntries, upsertEntry, extractText, DEFAULT_MD } from "../src/app.js";
+import worker, { ltxVideo, parseGradioEvents, spaceUrl, DEFAULT_PERCHANCE_URL, parseEntries, searchEntries, upsertEntry, extractText, DEFAULT_MD } from "../src/app.js";
 import entry from "../src/index.js";
 
 function fakeEnv(extra = {}) {
@@ -74,7 +74,7 @@ test("knowledge merge, image, video, MCP and UI routes", async () => {
   const img = await (await worker.fetch(post("/v1/image", { prompt: "a cat" }), env, ctx)).json();
   assert.equal(img.url, "https://perchance.org/rg4m14ri");
   assert.equal(DEFAULT_PERCHANCE_URL, img.url);
-  assert.equal((await worker.fetch(post("/v1/video", { prompt: "x" }), env, ctx)).status, 501);
+  assert.equal((await worker.fetch(post("/v1/video", { prompt: "x", backend: "wan" }), env, ctx)).status, 501);
   const tools = await (await worker.fetch(post("/mcp", { jsonrpc: "2.0", id: 1, method: "tools/list" }), env, ctx)).json();
   assert.ok(tools.result.tools.some((t) => t.name === "titan_chat"));
   const call = await (await worker.fetch(post("/mcp", { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "titan_chat", arguments: { message: "What is my test phrase?" } } }), env, ctx)).json();
@@ -138,4 +138,56 @@ test("look-up questions use Wikipedia before the cloud teacher", async () => {
   const env2 = fakeEnv({ __search: async () => ({ results: [{ title: "Peru", snippet: "Peru is a country.", source: "wikipedia" }] }) });
   const r2 = await (await worker.fetch(post("/v1/chat", { message: "What is the capital of Peru?" }), env2, ctx)).json();
   assert.equal(r2.source, "cloud:@cf/openai/gpt-oss-120b");
+});
+
+// A fake of the Hugging Face Space's Gradio API, recording what Titan sends.
+function fakeSpace({ error = false } = {}) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, method: init.method || "GET", headers: init.headers || {}, body: init.body });
+    if (url.endsWith("/gradio_api/upload")) return Response.json(["/tmp/gradio/abc/titan-input.png"]);
+    if (/\/gradio_api\/call\/[a-z_]+$/.test(url)) return Response.json({ event_id: "ev1" });
+    if (url.endsWith("/ev1")) return new Response(error
+      ? "event: error\ndata: null\n\n"
+      : 'event: heartbeat\ndata: null\n\nevent: complete\ndata: [{"video": {"path": "/tmp/gradio/out.mp4", "url": "https://lightricks-ltx-video-distilled.hf.space/gradio_api/file=/tmp/gradio/out.mp4"}, "subtitles": null}, 1234]\n\n');
+    return new Response("not found", { status: 404 });
+  };
+  return { calls, fetchImpl };
+}
+
+test("LTX on Hugging Face: text-to-video through the Space's Gradio API", async () => {
+  assert.equal(spaceUrl("Lightricks/ltx-video-distilled"), "https://lightricks-ltx-video-distilled.hf.space");
+  const sp = fakeSpace();
+  const v = await ltxVideo({ HF_TOKEN: "hf_x" }, { prompt: "a paper boat in the rain", seconds: 3, width: 700 }, sp.fetchImpl);
+  assert.equal(v.video_url, "https://lightricks-ltx-video-distilled.hf.space/gradio_api/file=/tmp/gradio/out.mp4");
+  assert.equal(v.seed, 1234);
+  const start = sp.calls.find((c) => c.url.endsWith("/gradio_api/call/text_to_video"));
+  const data = JSON.parse(start.body).data;
+  assert.equal(data.length, 13);
+  assert.deepEqual([data[0], data[6], data[7], data[5]], ["a paper boat in the rain", "text-to-video", 3, 704]);
+  assert.equal(start.headers.Authorization, "Bearer hf_x");
+});
+
+test("LTX on Hugging Face: image-to-video uploads the image first; errors are explained", async () => {
+  const sp = fakeSpace();
+  const png = btoa("fake-png-bytes");
+  const v = await ltxVideo({}, { prompt: "it starts to move", imageBase64: png }, sp.fetchImpl);
+  assert.equal(v.mode, "image-to-video");
+  const start = sp.calls.find((c) => c.url.endsWith("/gradio_api/call/image_to_video"));
+  assert.equal(JSON.parse(start.body).data[2].path, "/tmp/gradio/abc/titan-input.png");
+  await assert.rejects(ltxVideo({}, { prompt: "x" }, fakeSpace({ error: true }).fetchImpl), /quota/);
+  assert.throws(() => parseGradioEvents("event: heartbeat\ndata: null\n\n"), /without a result/);
+});
+
+test("/v1/video and /video use LTX on Hugging Face; device-only generators explain themselves", async () => {
+  const sp = fakeSpace();
+  const env = fakeEnv({ __fetch: sp.fetchImpl });
+  const r = await (await worker.fetch(post("/v1/video", { prompt: "sunrise over the sea", backend: "ltx-hf" }), env, ctx)).json();
+  assert.match(r.video_url, /out\.mp4$/);
+  const c = await (await worker.fetch(post("/v1/chat", { message: "/video a cat surfing" }), env, ctx)).json();
+  assert.match(c.video.video_url, /out\.mp4$/);
+  assert.equal((await worker.fetch(post("/v1/video", { prompt: "x", backend: "cogvideox" }), env, ctx)).status, 501);
+  const b = await (await worker.fetch(new Request("https://titan.example/v1/video/backends"), env, ctx)).json();
+  assert.equal(b.backends[0].name, "ltx-hf");
+  assert.equal(b.backends[0].available, true);
 });

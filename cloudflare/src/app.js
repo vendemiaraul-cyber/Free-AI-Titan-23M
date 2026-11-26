@@ -37,6 +37,8 @@ export const TEACHER_SYSTEM =
   "If the question needs real-time information you don't have, say so briefly.";
 
 const VIDEO_BACKENDS = [
+  { name: "ltx-hf", kind: "text/image-to-video", online: true, where: "Hugging Face (online)", available: true,
+    description: "LTX-Video 0.9.8 13B on Hugging Face (Lightricks' LTX Video Fast Space). Uses your Hugging Face account's free daily GPU time; 2–8 second clips, about a minute each." },
   { name: "animate", kind: "image-to-video", online: true, where: "browser", available: false,
     description: "Runs in your browser (pick 'animate — in this browser')." },
   ...["cogvideox", "ltx", "wan", "modelscope", "svd"].map((name) => ({
@@ -286,6 +288,66 @@ export async function wikipediaAnswer(question, search = webSearch) {
 }
 
 // ---------------------------------------------------------------------------
+// LTX-Video on Hugging Face (Gradio API of the "LTX Video Fast" Space, on free ZeroGPU)
+// ---------------------------------------------------------------------------
+export const DEFAULT_VIDEO_SPACE = "Lightricks/ltx-video-distilled";
+export const spaceUrl = (id) => `https://${id.toLowerCase().replace(/[^a-z0-9]+/g, "-")}.hf.space`;
+const LTX_NEGATIVE = "worst quality, inconsistent motion, blurry, jittery, distorted";
+
+/** Parse a Gradio server-sent-event stream; returns the `complete` payload or throws on `error`. */
+export function parseGradioEvents(text) {
+  for (const block of String(text).split(/\r?\n\r?\n/)) {
+    const ev = (block.match(/^event:\s*(.+)$/m) || [])[1];
+    const data = (block.match(/^data:\s*(.*)$/m) || [])[1];
+    if (ev === "complete") return JSON.parse(data);
+    if (ev === "error") {
+      let msg = null;
+      try { msg = JSON.parse(data); } catch (e) { msg = data; }
+      throw new Error(msg && msg !== "null" ? String(msg) : "the Space reported an error (often: the free daily GPU quota is used up, or the Space is busy)");
+    }
+  }
+  throw new Error("the Space closed the connection without a result");
+}
+
+/** Generate a clip with LTX-Video on Hugging Face. Text-to-video, or image-to-video when an image is given. */
+export async function ltxVideo(env, { prompt, negative = "", imageBase64 = null, seconds = 2, width = 704, height = 512 }, fetchImpl = env.__fetch || fetch) {
+  const space = env.HF_VIDEO_SPACE || DEFAULT_VIDEO_SPACE;
+  const base = spaceUrl(space);
+  const auth = env.HF_TOKEN ? { Authorization: `Bearer ${env.HF_TOKEN}` } : {};
+  const snap = (n, lo, hi) => Math.max(lo, Math.min(hi, Math.round(Number(n) / 32) * 32));
+  seconds = Math.max(0.3, Math.min(8.5, Number(seconds) || 2));
+  width = snap(width || 704, 256, 1280);
+  height = snap(height || 512, 256, 1280);
+  let api = "text_to_video", mode = "text-to-video", image = null;
+  if (imageBase64) {
+    const bytes = Uint8Array.from(atob(String(imageBase64).replace(/^data:[^,]+,/, "")), (c) => c.charCodeAt(0));
+    const form = new FormData();
+    form.append("files", new Blob([bytes], { type: "image/png" }), "titan-input.png");
+    const up = await fetchImpl(`${base}/gradio_api/upload`, { method: "POST", headers: auth, body: form });
+    if (!up.ok) throw new Error(`uploading the image to Hugging Face failed (HTTP ${up.status})`);
+    const [path] = await up.json();
+    image = { path, meta: { _type: "gradio.FileData" } };
+    api = "image_to_video"; mode = "image-to-video";
+  }
+  // inputs, in the Space's order: prompt, negative, image, video, height, width, mode, duration,
+  // frames_to_use, seed, randomize_seed, guidance_scale, improve_texture
+  const data = [String(prompt || ""), negative || LTX_NEGATIVE, image, null, height, width, mode, seconds, 9, 42, true, 1, true];
+  const start = await fetchImpl(`${base}/gradio_api/call/${api}`, {
+    method: "POST", headers: { ...auth, "Content-Type": "application/json" }, body: JSON.stringify({ data }),
+  });
+  if (!start.ok) throw new Error(`Hugging Face refused the request (HTTP ${start.status})${env.HF_TOKEN ? "" : ": add an HF_TOKEN secret to the Worker"}`);
+  const { event_id } = await start.json();
+  const stream = await fetchImpl(`${base}/gradio_api/call/${api}/${event_id}`, { headers: auth });
+  if (!stream.ok) throw new Error(`Hugging Face stopped the generation (HTTP ${stream.status})`);
+  const out = parseGradioEvents(await stream.text());
+  const file = (out[0] && (out[0].video || out[0])) || {};
+  const video_url = file.url || (file.path ? `${base}/gradio_api/file=${file.path}` : null);
+  if (!video_url) throw new Error("the Space finished but returned no video");
+  return { ok: true, backend: "ltx-hf", video_url, seed: out[1], seconds, width, height, mode, space,
+    notes: [`made with LTX-Video on Hugging Face (${space})`] };
+}
+
+// ---------------------------------------------------------------------------
 // Knowledge + learning
 // ---------------------------------------------------------------------------
 // KV when bound, otherwise an in-memory store (lasts as long as the Worker instance).
@@ -345,7 +407,8 @@ const HELP = `Commands:
   /teach <question> | <answer> teach Titan yourself
   /learn <question>            force a lesson from gpt-oss-120b
   /knowledge                   how much Titan knows
-Video: use the Video tab ("animate" runs in your browser; the heavy generators run on your device with titan.py).`;
+  /video <prompt>              make a video with LTX-Video on Hugging Face
+Video tab: LTX on Hugging Face, or "animate" right in your browser.`;
 
 async function chat(env, ctx, message) {
   const msg = String(message || "").trim();
@@ -362,6 +425,11 @@ async function chat(env, ctx, message) {
     if (cmd === "/search") {
       const res = await webSearch(arg);
       return { reply: res.results.map((r) => `• ${r.title}: ${r.snippet.slice(0, 300)} ${r.url}`).join("\n") || "No results.", source: "web", notices: [], search: res };
+    }
+    if (cmd === "/video") {
+      if (!arg) return { reply: "Usage: /video <what should happen in the clip>", source: "command", notices: [] };
+      const v = await ltxVideo(env, { prompt: arg });
+      return { reply: `Here's your clip (LTX-Video on Hugging Face, ${v.seconds}s).`, source: "ltx-hf", notices: [], video: v };
     }
     if (cmd === "/image") return { reply: `Open Titan's Perchance generator (${perchanceUrl(env)}) and use this prompt: ${arg}`, source: "perchance", notices: [], image: imageInfo(env, arg) };
     if (cmd === "/teach") {
@@ -546,8 +614,13 @@ export default {
         }
         case "/v1/image":
           return json(imageInfo(env, String(body.prompt || "")));
-        case "/v1/video":
-          return json({ error: "Video generators run on your device: use the browser 'animate' option or run titan.py serve." }, 501);
+        case "/v1/video": {
+          const backend = body.backend || "ltx-hf";
+          if (backend !== "ltx-hf")
+            return json({ error: `${backend} runs on your own device with titan.py. Online, pick ltx-hf (Hugging Face) or animate (in your browser).` }, 501);
+          return json(await ltxVideo(env, { prompt: body.prompt, negative: body.negative_prompt, imageBase64: body.image_base64,
+            seconds: body.seconds || (body.frames ? body.frames / 30 : 2), width: body.width, height: body.height }));
+        }
         case "/mcp": {
           const out = Array.isArray(body)
             ? (await Promise.all(body.map((m) => mcpHandle(env, ctx, m)))).filter(Boolean)

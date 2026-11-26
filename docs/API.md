@@ -19,7 +19,7 @@ header is required on everything except `/`, `/v1/health`, `GET /v1/knowledge`,
 | `POST /v1/learn` | ✅ | ✅ |
 | `GET/POST /v1/knowledge`, `GET /v1/knowledge/entries` | ✅ | ✅ |
 | `POST /v1/image`, `GET /v1/image/status` | ✅ headless Perchance | ✅ returns your Perchance link |
-| `POST /v1/video`, `GET /v1/video/backends` | ✅ | 501 (use browser `animate`) |
+| `POST /v1/video`, `GET /v1/video/backends` | ✅ | ✅ `ltx-hf` (LTX on Hugging Face); 501 for device-only generators |
 | `GET/POST /v1/video/download` | ✅ | – |
 | `GET /v1/search?q=` | ✅ | ✅ |
 | `GET /v1/reports` | ✅ | ✅ |
@@ -141,6 +141,13 @@ progress. Only the files the diffusers pipeline loads are downloaded. Gated mode
   "frames": 97, "fps": 24, "steps": 40, "seed": 7, "negative_prompt": "",
   "image_base64": null }
 ```
+
+`"backend": "ltx-hf"` makes the clip with LTX-Video on Hugging Face, in both editions: text-to-video,
+or image-to-video when `image_base64` is given. It takes `seconds` (0.3–8.5), `width` and `height`
+(multiples of 32, 256–1280) and returns `video_url`. It runs on the
+[LTX Video Fast](https://huggingface.co/spaces/Lightricks/ltx-video-distilled) Space and uses the free
+daily GPU time of the Hugging Face account in the `HF_TOKEN` secret (`HF_VIDEO_SPACE` picks another
+Space with the same API).
 
 Returns `{ "ok": true, "backend", "file", "video_url", "frames", "fps", "seed", "notes" }`. The
 output is MP4 when `imageio-ffmpeg` is installed, otherwise an animated GIF. Image-to-video

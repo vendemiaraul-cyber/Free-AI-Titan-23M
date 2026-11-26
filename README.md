@@ -17,7 +17,7 @@ It comes in two editions:
 | Where | Downloaded, runs on your device | Your Cloudflare Worker, talk to it in the browser |
 | Brain | The PyTorch Titan model (23M–1.3B) + `TITAN.md` | `TITAN.md` in Workers KV + gpt-oss-120b |
 | Images | Your Perchance generator, driven automatically | Your Perchance generator (opens it) |
-| Video | All generators, on your device | Only `animate`, in your browser |
+| Video | All generators, on your device, plus LTX on Hugging Face | LTX on Hugging Face, and `animate` in your browser |
 | API | REST, OpenAI-compatible chat, MCP (stdio + HTTP) | REST, OpenAI-compatible chat, MCP (HTTP) |
 
 ## How Titan learns
@@ -114,6 +114,7 @@ GPU cluster and trillions of words of training data.
 
 | Backend | Type | Model | Online? |
 |---|---|---|---|
+| `ltx-hf` | text or image → video | LTX-Video 0.9.8 13B on Hugging Face ([LTX Video Fast](https://huggingface.co/spaces/Lightricks/ltx-video-distilled) Space) | ✅ online, free daily GPU time with `HF_TOKEN` |
 | `animate` | image → video | Ken Burns pan/zoom (CPU, no download) | ✅ also runs in the browser |
 | `cogvideox` | text → video | `THUDM/CogVideoX-2b` | device only |
 | `ltx` | text → video | `Lightricks/LTX-Video` | device only |
